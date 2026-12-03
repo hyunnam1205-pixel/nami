@@ -1,0 +1,41 @@
+name: 폴드8 특가 알림
+
+on:
+  schedule:
+    # 한국시간 08:00~24:00 사이 30분마다 (UTC 기준)
+    - cron: "*/30 23,0-15 * * *"
+  workflow_dispatch:
+    inputs:
+      test:
+        description: "테스트 메시지만 보내기"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 특가 확인
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          PRICE_LIMIT: ${{ vars.PRICE_LIMIT }}
+          TEST_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.test }}
+        run: python fold8_alert.py
+
+      - name: 기록 저장
+        if: github.event_name == 'schedule'
+        run: |
+          git config user.name "fold8-bot"
+          git config user.email "fold8-bot@users.noreply.github.com"
+          git add state.json
+          git diff --cached --quiet || { git commit -m "update state" && git push; }
