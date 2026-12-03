@@ -30,6 +30,7 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 PRICE_LIMIT = int(os.environ.get("PRICE_LIMIT") or 2050000)
+FEEL_LIMIT = int(os.environ.get("FEEL_LIMIT") or 2000000)   # 제목 속 체감가 기준
 PCODE = os.environ.get("DANAWA_PCODE") or "123606490"
 TEST_MODE = os.environ.get("TEST_MODE", "").lower() == "true"
 
@@ -38,8 +39,15 @@ INCLUDE_ANY = ["512"]
 EXCLUDE = ["울트라", "256", "중고", "케이스", "필름", "번호이동", "기기변경", "성지"]
 
 
-def http_get(url: str) -> str:
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Language": "ko-KR"})
+def http_get(url: str, referer: str = "") -> str:
+    headers = {
+        "User-Agent": UA,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "ko-KR,ko;q=0.9,en;q=0.6",
+    }
+    if referer:
+        headers["Referer"] = referer
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=20) as r:
         raw = r.read()
         charset = r.headers.get_content_charset() or "utf-8"
@@ -79,7 +87,22 @@ def save_state(state: dict) -> None:
 
 
 def danawa_lowest():
-    html = http_get(f"https://prod.danawa.com/info/?pcode={PCODE}")
+    urls = [
+        (f"https://prod.danawa.com/info/?pcode={PCODE}", "https://search.danawa.com/"),
+        (f"https://m.danawa.com/product/product.html?code={PCODE}", "https://m.danawa.com/"),
+    ]
+    for url, ref in urls:
+        try:
+            price = parse_danawa(http_get(url, ref))
+            if price:
+                return price
+        except Exception as e:
+            print(f"다나와 접속 실패 ({url.split('/')[2]}):", e)
+    print("다나와 가격을 찾지 못함")
+    return None
+
+
+def parse_danawa(html: str):
     patterns = [
         r'"lowPrice"\s*:\s*"?(\d{6,8})',
         r'class="lwst_prc"[^>]*>\s*<[^>]*>\s*<em[^>]*>([\d,]+)',
@@ -92,7 +115,6 @@ def danawa_lowest():
             price = int(m.group(1).replace(",", ""))
             if 1_000_000 <= price <= 4_000_000:
                 return price
-    print("다나와 가격을 찾지 못함 (페이지 구조 변경 가능성)")
     return None
 
 
@@ -115,6 +137,21 @@ def price_in_title(title: str):
     return None
 
 
+def feel_in_title(title: str):
+    # 예) "체감 194", "체감가229만", "체감 189.5만"
+    m = re.search(r"체감가?\s*(\d{3}(?:\.\d)?)\s*만?", title)
+    return int(float(m.group(1)) * 10000) if m else None
+
+
+def is_good_deal(d: dict) -> bool:
+    feel = feel_in_title(d["title"])
+    if feel is not None and feel <= FEEL_LIMIT:
+        return True
+    if d["price"] is not None and d["price"] <= PRICE_LIMIT:
+        return True
+    return d["price"] is None and feel is None   # 가격 정보가 없으면 일단 알림
+
+
 def ppomppu_deals():
     root = ET.fromstring(http_get("https://www.ppomppu.co.kr/rss.php?id=ppomppu"))
     deals = []
@@ -123,6 +160,30 @@ def ppomppu_deals():
         link = (item.findtext("link") or "").strip()
         if title_matches(title):
             deals.append({"title": title, "link": link, "price": price_in_title(title)})
+    return deals
+
+
+def strip_tags(s: str) -> str:
+    s = re.sub(r"<[^>]+>", " ", s)
+    s = s.replace("&amp;", "&").replace("&nbsp;", " ").replace("&quot;", '"')
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def arca_deals():
+    url = "https://arca.live/b/hotdeal?target=title&keyword=" + urllib.parse.quote("폴드8")
+    html = http_get(url, "https://arca.live/b/hotdeal")
+    deals, seen_ids = [], set()
+    for m in re.finditer(r'class="title hybrid-title"\s+href="/b/hotdeal/(\d+)[^"]*"[^>]*>(.*?)</a>', html, re.S):
+        pid = m.group(1)
+        title = re.sub(r"\[\d+\]\s*$", "", strip_tags(m.group(2))).strip()
+        if pid in seen_ids or not title_matches(title):
+            continue
+        seen_ids.add(pid)
+        row = html[m.end(): m.end() + 1500]
+        pm = re.search(r'deal-price[^>]*>\s*([\d,]{7,})\s*원', row)
+        price = int(pm.group(1).replace(",", "")) if pm else price_in_title(title)
+        deals.append({"title": title, "link": f"https://arca.live/b/hotdeal/{pid}", "price": price})
+    print(f"아카라이브 폴드8 512 글: {len(deals)}개")
     return deals
 
 
@@ -151,18 +212,26 @@ def main() -> int:
     except Exception as e:
         print("다나와 확인 실패:", e)
 
-    try:
-        seen = set(state.get("ppomppu_seen", []))
-        for d in ppomppu_deals():
-            if d["link"] in seen:
-                continue
-            seen.add(d["link"])
-            if d["price"] is None or d["price"] <= PRICE_LIMIT:
-                p = won(d["price"]) if d["price"] else "가격 미표기"
-                alerts.append(f"🔥 뽐뿌 핫딜 ({p})\n{d['title']}\n{d['link']}")
-        state["ppomppu_seen"] = list(seen)[-200:]
-    except Exception as e:
-        print("뽐뿌 확인 실패:", e)
+    for name, key, fetch in (("뽐뿌", "ppomppu_seen", ppomppu_deals),
+                             ("아카라이브", "arca_seen", arca_deals)):
+        try:
+            seen = set(state.get(key, []))
+            first_run = key not in state
+            for d in fetch():
+                if d["link"] in seen:
+                    continue
+                seen.add(d["link"])
+                if first_run and name == "아카라이브":
+                    continue   # 처음 실행 때는 예전 글 알림 생략
+                if is_good_deal(d):
+                    p = won(d["price"]) if d["price"] else "결제가 미표기"
+                    feel = feel_in_title(d["title"])
+                    if feel:
+                        p += f" / 체감 {feel // 10000}만"
+                    alerts.append(f"🔥 {name} 핫딜 ({p})\n{d['title']}\n{d['link']}")
+            state[key] = list(seen)[-200:]
+        except Exception as e:
+            print(f"{name} 확인 실패:", e)
 
     for a in alerts:
         send_telegram(f"[폴드8 512GB 특가 · {now}]\n{a}")
